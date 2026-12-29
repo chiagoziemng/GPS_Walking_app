@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>My Farm Measurer</title>
+  <style>
+    body { font-family: Arial, sans-serif; margin: 16px; max-width: 600px; }
+    button { font-size: 18px; padding: 12px 20px; margin: 4px; }
+    .big { font-size: 24px; font-weight: bold; }
+    #status { color: #555; }
+  </style>
+</head>
+<body>
+  <h1>My Farm Measurer</h1>
+  <p id="status">Press "Start Walking" to begin.</p>
+
+  <p>Latitude:  <span id="lat"   class="big">—</span></p>
+  <p>Longitude: <span id="lon"   class="big">—</span></p>
+  <p>Accuracy:  <span id="acc">—</span> meters</p>
+  <p>Points collected: <span id="count" class="big">0</span></p>
+  <p>Distance walked:  <span id="dist"  class="big">0</span> meters</p>
+
+  <button id="startBtn">Start Walking</button>
+  <button id="stopBtn">Stop</button>
+  <button id="resetBtn">Reset</button>
+
+  <script>
+    // ---------- our simple memory ----------
+    let watching = false;       // are we recording right now?
+    let watchId = null;         // ID of the GPS watcher
+    let points = [];            // every point we collected
+    let totalDistance = 0;      // in meters
+
+    // ---------- the parts of the page we will change ----------
+    const statusEl = document.getElementById("status");
+    const latEl    = document.getElementById("lat");
+    const lonEl    = document.getElementById("lon");
+    const accEl    = document.getElementById("acc");
+    const countEl  = document.getElementById("count");
+    const distEl   = document.getElementById("dist");
+
+    // ---------- turns two GPS points into meters ----------
+    // (it's called "haversine" — don't worry about the math, it just works)
+    function distanceInMeters(lat1, lon1, lat2, lon2) {
+      const R = 6371000; // Earth's radius in meters
+      const toRad = (deg) => deg * Math.PI / 180;
+      const dLat = toRad(lat2 - lat1);
+      const dLon = toRad(lon2 - lon1);
+      const a = Math.sin(dLat/2) * Math.sin(dLat/2) +
+                Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) *
+                Math.sin(dLon/2) * Math.sin(dLon/2);
+      const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+      return R * c;
+    }
+
+    // ---------- START ----------
+    document.getElementById("startBtn").onclick = function () {
+      if (watching) return;
+      watching = true;
+      statusEl.textContent = "Recording... walk around your farm.";
+
+      watchId = navigator.geolocation.watchPosition(
+        // this runs every time the GPS updates
+        function (position) {
+          const lat = position.coords.latitude;
+          const lon = position.coords.longitude;
+          const acc = position.coords.accuracy;
+
+          latEl.textContent = lat.toFixed(6);
+          lonEl.textContent = lon.toFixed(6);
+          accEl.textContent = acc.toFixed(1);
+
+          // measure the step from the last point to this new one
+          if (points.length > 0) {
+            const last = points[points.length - 1];
+            totalDistance += distanceInMeters(last.lat, last.lon, lat, lon);
+          }
+
+          points.push({ lat: lat, lon: lon, acc: acc, time: Date.now() });
+
+          countEl.textContent = points.length;
+          distEl.textContent  = totalDistance.toFixed(1);
+        },
+        // this runs if something goes wrong
+        function (error) {
+          statusEl.textContent = "GPS error: " + error.message;
+        },
+        { enableHighAccuracy: true, maximumAge: 0, timeout: 10000 }
+      );
+    };
+
+    // ---------- STOP ----------
+    document.getElementById("stopBtn").onclick = function () {
+      if (watchId !== null) {
+        navigator.geolocation.clearWatch(watchId);
+        watchId = null;
+      }
+      watching = false;
+      statusEl.textContent = "Stopped. You collected " + points.length +
+                             " points and walked " +
+                             totalDistance.toFixed(1) + " meters.";
+    };
+
+    // ---------- RESET ----------
+    document.getElementById("resetBtn").onclick = function () {
+      if (watchId !== null) {
+        navigator.geolocation.clearWatch(watchId);
+        watchId = null;
+      }
+      watching = false;
+      points = [];
+      totalDistance = 0;
+      latEl.textContent = "—";
+      lonEl.textContent = "—";
+      accEl.textContent = "—";
+      countEl.textContent = "0";
+      distEl.textContent = "0";
+      statusEl.textContent = "Reset. Press 'Start Walking' to begin.";
+    };
+  </script>
+</body>
+</html>
