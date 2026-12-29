@@ -1,0 +1,19 @@
+{
+  "name": "AgriTrace Farm Measurer",
+  "short_name": "Farm Measurer",
+  "description": "Measure smallholder farms offline with GPS",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#2e7d32",
+  "orientation": "portrait",
+  "icons": [
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}
