@@ -9,6 +9,8 @@
     button { font-size: 18px; padding: 12px 20px; margin: 4px; }
     .big { font-size: 24px; font-weight: bold; }
     #status { color: #555; }
+    #saved  { color: green; font-weight: bold; }
+    canvas { border: 1px solid #ccc; display: block; margin: 12px 0; }
   </style>
 </head>
 <body>
@@ -18,32 +20,47 @@
   <p>Latitude:  <span id="lat"   class="big">—</span></p>
   <p>Longitude: <span id="lon"   class="big">—</span></p>
   <p>Accuracy:  <span id="acc">—</span> meters</p>
-  <p>Points collected: <span id="count" class="big">0</span></p>
-  <p>Distance walked:  <span id="dist"  class="big">0</span> meters</p>
+  <p>Points kept: <span id="count" class="big">0</span></p>
+  <p>Distance walked: <span id="dist" class="big">0</span> meters</p>
+  <p>Area: <span id="area" class="big">0</span> hectares</p>
+  <p id="saved"></p>
+
+  <canvas id="shape" width="360" height="360"></canvas>
 
   <button id="startBtn">Start Walking</button>
   <button id="stopBtn">Stop</button>
   <button id="resetBtn">Reset</button>
 
   <script>
-    // ---------- our simple memory ----------
-    let watching = false;       // are we recording right now?
-    let watchId = null;         // ID of the GPS watcher
-    let points = [];            // every point we collected
-    let totalDistance = 0;      // in meters
+    // ===================================================
+    //  SETTINGS — you can change these numbers
+    // ===================================================
+    const STORAGE_KEY       = "agritrace_points_v2";
+    const MIN_MOVE_METERS   = 3;    // ignore wobbles smaller than this
+    const MAX_ACCURACY      = 25;   // ignore points where GPS is worse than this
 
-    // ---------- the parts of the page we will change ----------
+    // ---------- our memory ----------
+    let watching = false;
+    let watchId = null;
+    let points = [];             // points we KEEP (wobbles removed)
+    let totalDistance = 0;
+
+    // ---------- page parts ----------
     const statusEl = document.getElementById("status");
     const latEl    = document.getElementById("lat");
     const lonEl    = document.getElementById("lon");
     const accEl    = document.getElementById("acc");
     const countEl  = document.getElementById("count");
     const distEl   = document.getElementById("dist");
+    const areaEl   = document.getElementById("area");
+    const savedEl  = document.getElementById("saved");
+    const canvas   = document.getElementById("shape");
 
-    // ---------- turns two GPS points into meters ----------
-    // (it's called "haversine" — don't worry about the math, it just works)
+    // ===================================================
+    //  MATH #1 — distance in meters between two points
+    // ===================================================
     function distanceInMeters(lat1, lon1, lat2, lon2) {
-      const R = 6371000; // Earth's radius in meters
+      const R = 6371000;
       const toRad = (deg) => deg * Math.PI / 180;
       const dLat = toRad(lat2 - lat1);
       const dLon = toRad(lon2 - lon1);
@@ -54,6 +71,164 @@
       return R * c;
     }
 
+    // ===================================================
+    //  MATH #2 — area of the shape (shoelace formula)
+    //  works on a flat grid, so we first convert lat/lon
+    //  into meters, using the first point as (0,0).
+    // ===================================================
+    function computeAreaInSquareMeters(pts) {
+      if (pts.length < 3) return 0;          // need 3+ points to have a shape
+
+      const lat0 = pts[0].lat;
+      const lon0 = pts[0].lon;
+      const cosLat0 = Math.cos(lat0 * Math.PI / 180);
+      const M_PER_DEG_LAT = 110540;
+      const M_PER_DEG_LON = 111320 * cosLat0;
+
+      const xy = pts.map(p => ({
+        x: (p.lon - lon0) * M_PER_DEG_LON,
+        y: (p.lat - lat0) * M_PER_DEG_LAT
+      }));
+
+      // the shoelace formula
+      let sum = 0;
+      for (let i = 0; i < xy.length; i++) {
+        const j = (i + 1) % xy.length;       // "wrap" back to the first point
+        sum += xy[i].x * xy[j].y - xy[j].x * xy[i].y;
+      }
+      return Math.abs(sum) / 2;
+    }
+
+    // ===================================================
+    //  DRAW — show the shape on the canvas
+    // ===================================================
+    function drawShape(pts) {
+      const ctx = canvas.getContext("2d");
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      if (pts.length < 2) return;
+
+      const lat0 = pts[0].lat;
+      const lon0 = pts[0].lon;
+      const cosLat0 = Math.cos(lat0 * Math.PI / 180);
+
+      // convert to meters (and flip y so north is up)
+      const coords = pts.map(p => ({
+        x:  (p.lon - lon0) * 111320 * cosLat0,
+        y: -(p.lat - lat0) * 110540
+      }));
+
+      // find the smallest box that fits all the points
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      coords.forEach(c => {
+        if (c.x < minX) minX = c.x;  if (c.x > maxX) maxX = c.x;
+        if (c.y < minY) minY = c.y;  if (c.y > maxY) maxY = c.y;
+      });
+
+      const pad = 20;
+      const rangeX = Math.max(maxX - minX, 1);
+      const rangeY = Math.max(maxY - minY, 1);
+      const scale  = Math.min(
+        (canvas.width  - pad * 2) / rangeX,
+        (canvas.height - pad * 2) / rangeY
+      );
+      const offX = (canvas.width  - rangeX * scale) / 2;
+      const offY = (canvas.height - rangeY * scale) / 2;
+
+      const toCanvas = (c) => ({
+        x: offX + (c.x - minX) * scale,
+        y: offY + (c.y - minY) * scale
+      });
+
+      // draw the filled shape
+      ctx.beginPath();
+      coords.forEach((c, i) => {
+        const p = toCanvas(c);
+        if (i === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y);
+      });
+      ctx.closePath();                          // <-- closes the shape
+      ctx.fillStyle = "rgba(76, 175, 80, 0.2)";
+      ctx.fill();
+      ctx.strokeStyle = "#2e7d32";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      // draw the points
+      ctx.fillStyle = "#1b5e20";
+      coords.forEach(c => {
+        const p = toCanvas(c);
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, 3, 0, Math.PI * 2);
+        ctx.fill();
+      });
+
+      // mark the start with a red dot
+      const start = toCanvas(coords[0]);
+      ctx.fillStyle = "#f44336";
+      ctx.beginPath();
+      ctx.arc(start.x, start.y, 5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // ===================================================
+    //  SAVE / LOAD
+    // ===================================================
+    function save() {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify({
+          points: points,
+          totalDistance: totalDistance
+        }));
+        savedEl.textContent = "Saved ✓ (" + points.length + " points)";
+      } catch (e) {
+        savedEl.textContent = "Could not save: " + e.message;
+      }
+    }
+
+    function load() {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return;
+      try {
+        const data = JSON.parse(raw);
+        points = data.points || [];
+        totalDistance = data.totalDistance || 0;
+        refreshDisplay();
+        if (points.length > 0) {
+          statusEl.textContent = "Restored " + points.length + " points.";
+          savedEl.textContent = "Saved ✓";
+        }
+      } catch (e) {
+        statusEl.textContent = "Could not read saved data: " + e.message;
+      }
+    }
+
+    // ===================================================
+    //  REFRESH — update every number and the drawing
+    // ===================================================
+    function refreshDisplay() {
+      countEl.textContent = points.length;
+      distEl.textContent  = totalDistance.toFixed(1);
+      const areaM2  = computeAreaInSquareMeters(points);
+      const areaHa  = areaM2 / 10000;
+      areaEl.textContent = areaHa.toFixed(4);
+      drawShape(points);
+    }
+
+    // ===================================================
+    //  THE WOBBLE FILTER — should we keep this new point?
+    // ===================================================
+    function shouldKeepPoint(newPoint) {
+      // 1. ignore really bad GPS readings
+      if (newPoint.acc > MAX_ACCURACY) return false;
+
+      // 2. ignore tiny movements from the last kept point
+      if (points.length > 0) {
+        const last = points[points.length - 1];
+        const moved = distanceInMeters(last.lat, last.lon, newPoint.lat, newPoint.lon);
+        if (moved < MIN_MOVE_METERS) return false;
+      }
+      return true;
+    }
+
     // ---------- START ----------
     document.getElementById("startBtn").onclick = function () {
       if (watching) return;
@@ -61,28 +236,32 @@
       statusEl.textContent = "Recording... walk around your farm.";
 
       watchId = navigator.geolocation.watchPosition(
-        // this runs every time the GPS updates
         function (position) {
-          const lat = position.coords.latitude;
-          const lon = position.coords.longitude;
-          const acc = position.coords.accuracy;
+          const newPoint = {
+            lat: position.coords.latitude,
+            lon: position.coords.longitude,
+            acc: position.coords.accuracy,
+            time: Date.now()
+          };
 
-          latEl.textContent = lat.toFixed(6);
-          lonEl.textContent = lon.toFixed(6);
-          accEl.textContent = acc.toFixed(1);
+          // always update the live numbers
+          latEl.textContent = newPoint.lat.toFixed(6);
+          lonEl.textContent = newPoint.lon.toFixed(6);
+          accEl.textContent = newPoint.acc.toFixed(1);
 
-          // measure the step from the last point to this new one
-          if (points.length > 0) {
-            const last = points[points.length - 1];
-            totalDistance += distanceInMeters(last.lat, last.lon, lat, lon);
+          // but only KEEP the point if it passes the filter
+          if (shouldKeepPoint(newPoint)) {
+            if (points.length > 0) {
+              const last = points[points.length - 1];
+              totalDistance += distanceInMeters(
+                last.lat, last.lon, newPoint.lat, newPoint.lon
+              );
+            }
+            points.push(newPoint);
+            refreshDisplay();
+            save();
           }
-
-          points.push({ lat: lat, lon: lon, acc: acc, time: Date.now() });
-
-          countEl.textContent = points.length;
-          distEl.textContent  = totalDistance.toFixed(1);
         },
-        // this runs if something goes wrong
         function (error) {
           statusEl.textContent = "GPS error: " + error.message;
         },
@@ -97,9 +276,11 @@
         watchId = null;
       }
       watching = false;
-      statusEl.textContent = "Stopped. You collected " + points.length +
-                             " points and walked " +
-                             totalDistance.toFixed(1) + " meters.";
+      const areaHa = computeAreaInSquareMeters(points) / 10000;
+      statusEl.textContent =
+        "Stopped. " + points.length + " points, " +
+        totalDistance.toFixed(1) + " m walked, " +
+        areaHa.toFixed(4) + " hectares.";
     };
 
     // ---------- RESET ----------
@@ -114,10 +295,14 @@
       latEl.textContent = "—";
       lonEl.textContent = "—";
       accEl.textContent = "—";
-      countEl.textContent = "0";
-      distEl.textContent = "0";
+      savedEl.textContent = "";
+      localStorage.removeItem(STORAGE_KEY);
+      refreshDisplay();
       statusEl.textContent = "Reset. Press 'Start Walking' to begin.";
     };
+
+    // ---------- when the page opens ----------
+    load();
   </script>
 </body>
 </html>
