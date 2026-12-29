@@ -6,58 +6,88 @@
   <title>My Farm Measurer</title>
   <style>
     body { font-family: Arial, sans-serif; margin: 16px; max-width: 600px; }
-    button { font-size: 18px; padding: 12px 20px; margin: 4px; }
+    button { font-size: 16px; padding: 10px 16px; margin: 4px 4px 4px 0; }
     .big { font-size: 24px; font-weight: bold; }
     #status { color: #555; }
     #saved  { color: green; font-weight: bold; }
+    #warning { color: #c62828; font-weight: bold; min-height: 20px; }
     canvas { border: 1px solid #ccc; display: block; margin: 12px 0; }
+    .section { border-top: 2px solid #ddd; margin-top: 20px; padding-top: 12px; }
+    .farm-row { border: 1px solid #ccc; border-radius: 6px; padding: 8px; margin: 8px 0; }
+    .farm-name { font-weight: bold; font-size: 18px; }
+    .farm-meta { color: #666; font-size: 14px; margin-bottom: 6px; }
+    input[type="text"] { font-size: 16px; padding: 8px; width: 100%; box-sizing: border-box; margin: 4px 0; }
   </style>
 </head>
 <body>
   <h1>My Farm Measurer</h1>
-  <p id="status">Press "Start Walking" to begin.</p>
 
+  <p id="status">Press "Start Walking" to begin.</p>
   <p>Latitude:  <span id="lat"   class="big">—</span></p>
   <p>Longitude: <span id="lon"   class="big">—</span></p>
   <p>Accuracy:  <span id="acc">—</span> meters</p>
   <p>Points kept: <span id="count" class="big">0</span></p>
   <p>Distance walked: <span id="dist" class="big">0</span> meters</p>
   <p>Area: <span id="area" class="big">0</span> hectares</p>
+  <p id="warning"></p>
   <p id="saved"></p>
 
   <canvas id="shape" width="360" height="360"></canvas>
 
   <button id="startBtn">Start Walking</button>
   <button id="stopBtn">Stop</button>
-  <button id="resetBtn">Reset</button>
+  <button id="resetBtn">Clear This Walk</button>
+
+  <div class="section">
+    <h2>Save this farm</h2>
+    <input id="farmName" type="text" placeholder="e.g. Baba Musa's maize plot">
+    <button id="saveFarmBtn">Save Farm to List</button>
+  </div>
+
+  <div class="section">
+    <h2>My Farms (<span id="farmCount">0</span>)</h2>
+    <div id="farmList"></div>
+  </div>
 
   <script>
     // ===================================================
-    //  SETTINGS — you can change these numbers
+    //  SETTINGS
     // ===================================================
-    const STORAGE_KEY       = "agritrace_points_v2";
-    const MIN_MOVE_METERS   = 3;    // ignore wobbles smaller than this
-    const MAX_ACCURACY      = 25;   // ignore points where GPS is worse than this
+    const CURRENT_KEY     = "agritrace_current_v3";
+    const FARMS_KEY       = "agritrace_farms_v3";
+    const MIN_MOVE_METERS = 3;
+    const MAX_ACCURACY    = 25;
 
-    // ---------- our memory ----------
+    // ---------- memory ----------
     let watching = false;
     let watchId = null;
-    let points = [];             // points we KEEP (wobbles removed)
-    let totalDistance = 0;
+    let currentWalk = { points: [], totalDistance: 0 };
+    let savedFarms  = [];
 
     // ---------- page parts ----------
-    const statusEl = document.getElementById("status");
-    const latEl    = document.getElementById("lat");
-    const lonEl    = document.getElementById("lon");
-    const accEl    = document.getElementById("acc");
-    const countEl  = document.getElementById("count");
-    const distEl   = document.getElementById("dist");
-    const areaEl   = document.getElementById("area");
-    const savedEl  = document.getElementById("saved");
-    const canvas   = document.getElementById("shape");
+    const statusEl  = document.getElementById("status");
+    const latEl     = document.getElementById("lat");
+    const lonEl     = document.getElementById("lon");
+    const accEl     = document.getElementById("acc");
+    const countEl   = document.getElementById("count");
+    const distEl    = document.getElementById("dist");
+    const areaEl    = document.getElementById("area");
+    const warningEl = document.getElementById("warning");
+    const savedEl   = document.getElementById("saved");
+    const canvas    = document.getElementById("shape");
+    const farmNameInput = document.getElementById("farmName");
+    const farmListEl    = document.getElementById("farmList");
+    const farmCountEl   = document.getElementById("farmCount");
+
+    // ---------- make text safe before putting it in HTML ----------
+    function escapeHtml(s) {
+      return String(s)
+        .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+    }
 
     // ===================================================
-    //  MATH #1 — distance in meters between two points
+    //  MATH — distance in meters between two GPS points
     // ===================================================
     function distanceInMeters(lat1, lon1, lat2, lon2) {
       const R = 6371000;
@@ -72,52 +102,68 @@
     }
 
     // ===================================================
-    //  MATH #2 — area of the shape (shoelace formula)
-    //  works on a flat grid, so we first convert lat/lon
-    //  into meters, using the first point as (0,0).
+    //  MATH — area (shoelace formula)
     // ===================================================
     function computeAreaInSquareMeters(pts) {
-      if (pts.length < 3) return 0;          // need 3+ points to have a shape
-
-      const lat0 = pts[0].lat;
-      const lon0 = pts[0].lon;
+      if (pts.length < 3) return 0;
+      const lat0 = pts[0].lat, lon0 = pts[0].lon;
       const cosLat0 = Math.cos(lat0 * Math.PI / 180);
-      const M_PER_DEG_LAT = 110540;
-      const M_PER_DEG_LON = 111320 * cosLat0;
-
       const xy = pts.map(p => ({
-        x: (p.lon - lon0) * M_PER_DEG_LON,
-        y: (p.lat - lat0) * M_PER_DEG_LAT
+        x: (p.lon - lon0) * 111320 * cosLat0,
+        y: (p.lat - lat0) * 110540
       }));
-
-      // the shoelace formula
       let sum = 0;
       for (let i = 0; i < xy.length; i++) {
-        const j = (i + 1) % xy.length;       // "wrap" back to the first point
+        const j = (i + 1) % xy.length;
         sum += xy[i].x * xy[j].y - xy[j].x * xy[i].y;
       }
       return Math.abs(sum) / 2;
     }
 
     // ===================================================
-    //  DRAW — show the shape on the canvas
+    //  NEW — does the shape cross itself?
+    // ===================================================
+    function segmentsCross(p1, p2, p3, p4) {
+      const d = (p2.x - p1.x) * (p4.y - p3.y) - (p2.y - p1.y) * (p4.x - p3.x);
+      if (Math.abs(d) < 1e-12) return false;
+      const t = ((p3.x - p1.x) * (p4.y - p3.y) - (p3.y - p1.y) * (p4.x - p3.x)) / d;
+      const u = ((p3.x - p1.x) * (p2.y - p1.y) - (p3.y - p1.y) * (p2.x - p1.x)) / d;
+      return t > 0.001 && t < 0.999 && u > 0.001 && u < 0.999;
+    }
+
+    function hasSelfIntersection(pts) {
+      if (pts.length < 4) return false;
+      const lat0 = pts[0].lat, lon0 = pts[0].lon;
+      const cosLat0 = Math.cos(lat0 * Math.PI / 180);
+      const xy = pts.map(p => ({
+        x: (p.lon - lon0) * 111320 * cosLat0,
+        y: (p.lat - lat0) * 110540
+      }));
+      const n = xy.length;
+      for (let i = 0; i < n; i++) {
+        for (let j = i + 2; j < n; j++) {
+          if (i === 0 && j === n - 1) continue;   // first and last edges touch at the start
+          if (segmentsCross(xy[i], xy[(i+1)%n], xy[j], xy[(j+1)%n])) return true;
+        }
+      }
+      return false;
+    }
+
+    // ===================================================
+    //  DRAW the shape
     // ===================================================
     function drawShape(pts) {
       const ctx = canvas.getContext("2d");
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       if (pts.length < 2) return;
 
-      const lat0 = pts[0].lat;
-      const lon0 = pts[0].lon;
+      const lat0 = pts[0].lat, lon0 = pts[0].lon;
       const cosLat0 = Math.cos(lat0 * Math.PI / 180);
-
-      // convert to meters (and flip y so north is up)
       const coords = pts.map(p => ({
         x:  (p.lon - lon0) * 111320 * cosLat0,
         y: -(p.lat - lat0) * 110540
       }));
 
-      // find the smallest box that fits all the points
       let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
       coords.forEach(c => {
         if (c.x < minX) minX = c.x;  if (c.x > maxX) maxX = c.x;
@@ -127,32 +173,29 @@
       const pad = 20;
       const rangeX = Math.max(maxX - minX, 1);
       const rangeY = Math.max(maxY - minY, 1);
-      const scale  = Math.min(
+      const scale = Math.min(
         (canvas.width  - pad * 2) / rangeX,
         (canvas.height - pad * 2) / rangeY
       );
       const offX = (canvas.width  - rangeX * scale) / 2;
       const offY = (canvas.height - rangeY * scale) / 2;
-
       const toCanvas = (c) => ({
         x: offX + (c.x - minX) * scale,
         y: offY + (c.y - minY) * scale
       });
 
-      // draw the filled shape
       ctx.beginPath();
       coords.forEach((c, i) => {
         const p = toCanvas(c);
         if (i === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y);
       });
-      ctx.closePath();                          // <-- closes the shape
+      ctx.closePath();
       ctx.fillStyle = "rgba(76, 175, 80, 0.2)";
       ctx.fill();
       ctx.strokeStyle = "#2e7d32";
       ctx.lineWidth = 2;
       ctx.stroke();
 
-      // draw the points
       ctx.fillStyle = "#1b5e20";
       coords.forEach(c => {
         const p = toCanvas(c);
@@ -161,7 +204,6 @@
         ctx.fill();
       });
 
-      // mark the start with a red dot
       const start = toCanvas(coords[0]);
       ctx.fillStyle = "#f44336";
       ctx.beginPath();
@@ -170,66 +212,183 @@
     }
 
     // ===================================================
-    //  SAVE / LOAD
+    //  REFRESH the numbers + drawing
     // ===================================================
-    function save() {
+    function refreshDisplay() {
+      countEl.textContent = currentWalk.points.length;
+      distEl.textContent  = currentWalk.totalDistance.toFixed(1);
+      const areaM2 = computeAreaInSquareMeters(currentWalk.points);
+      areaEl.textContent = (areaM2 / 10000).toFixed(4);
+      drawShape(currentWalk.points);
+
+      // NEW: warn if the shape crosses itself
+      if (hasSelfIntersection(currentWalk.points)) {
+        warningEl.textContent = "⚠ The lines cross each other — the area may be wrong. Try walking again more carefully.";
+        areaEl.style.color = "#c62828";
+      } else {
+        warningEl.textContent = "";
+        areaEl.style.color = "";
+      }
+    }
+
+    // ===================================================
+    //  WOBBLE FILTER
+    // ===================================================
+    function shouldKeepPoint(newPoint) {
+      if (newPoint.acc > MAX_ACCURACY) return false;
+      const pts = currentWalk.points;
+      if (pts.length > 0) {
+        const last = pts[pts.length - 1];
+        if (distanceInMeters(last.lat, last.lon, newPoint.lat, newPoint.lon) < MIN_MOVE_METERS)
+          return false;
+      }
+      return true;
+    }
+
+    // ===================================================
+    //  SAVE / LOAD the CURRENT walk
+    // ===================================================
+    function saveCurrentWalk() {
       try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify({
-          points: points,
-          totalDistance: totalDistance
-        }));
-        savedEl.textContent = "Saved ✓ (" + points.length + " points)";
+        localStorage.setItem(CURRENT_KEY, JSON.stringify(currentWalk));
+        savedEl.textContent = "Saved ✓ (" + currentWalk.points.length + " points)";
       } catch (e) {
         savedEl.textContent = "Could not save: " + e.message;
       }
     }
 
-    function load() {
-      const raw = localStorage.getItem(STORAGE_KEY);
+    function loadCurrentWalk() {
+      const raw = localStorage.getItem(CURRENT_KEY);
       if (!raw) return;
       try {
         const data = JSON.parse(raw);
-        points = data.points || [];
-        totalDistance = data.totalDistance || 0;
+        currentWalk = {
+          points: data.points || [],
+          totalDistance: data.totalDistance || 0
+        };
         refreshDisplay();
-        if (points.length > 0) {
-          statusEl.textContent = "Restored " + points.length + " points.";
-          savedEl.textContent = "Saved ✓";
-        }
+        if (currentWalk.points.length > 0)
+          statusEl.textContent = "Restored " + currentWalk.points.length + " points.";
       } catch (e) {
         statusEl.textContent = "Could not read saved data: " + e.message;
       }
     }
 
     // ===================================================
-    //  REFRESH — update every number and the drawing
+    //  SAVE / LOAD the SAVED FARMS LIST
     // ===================================================
-    function refreshDisplay() {
-      countEl.textContent = points.length;
-      distEl.textContent  = totalDistance.toFixed(1);
-      const areaM2  = computeAreaInSquareMeters(points);
-      const areaHa  = areaM2 / 10000;
-      areaEl.textContent = areaHa.toFixed(4);
-      drawShape(points);
+    function saveFarmsList() {
+      localStorage.setItem(FARMS_KEY, JSON.stringify(savedFarms));
     }
 
-    // ===================================================
-    //  THE WOBBLE FILTER — should we keep this new point?
-    // ===================================================
-    function shouldKeepPoint(newPoint) {
-      // 1. ignore really bad GPS readings
-      if (newPoint.acc > MAX_ACCURACY) return false;
-
-      // 2. ignore tiny movements from the last kept point
-      if (points.length > 0) {
-        const last = points[points.length - 1];
-        const moved = distanceInMeters(last.lat, last.lon, newPoint.lat, newPoint.lon);
-        if (moved < MIN_MOVE_METERS) return false;
+    function loadFarmsList() {
+      const raw = localStorage.getItem(FARMS_KEY);
+      savedFarms = [];
+      if (raw) {
+        try { savedFarms = JSON.parse(raw) || []; }
+        catch (e) { savedFarms = []; }
       }
-      return true;
+      renderFarmList();
     }
 
-    // ---------- START ----------
+    // ===================================================
+    //  RENDER the list of saved farms
+    // ===================================================
+    function renderFarmList() {
+      farmCountEl.textContent = savedFarms.length;
+
+      if (savedFarms.length === 0) {
+        farmListEl.innerHTML = '<p style="color:#888">No farms saved yet.</p>';
+        return;
+      }
+
+      let html = "";
+      savedFarms.forEach((farm, idx) => {
+        const areaHa = (farm.areaM2 || 0) / 10000;
+        const date = new Date(farm.createdAt).toLocaleString();
+        html += '<div class="farm-row">' +
+          '<div class="farm-name">' + escapeHtml(farm.name) + '</div>' +
+          '<div class="farm-meta">' +
+            areaHa.toFixed(4) + ' ha · ' +
+            farm.points.length + ' points · ' +
+            escapeHtml(date) +
+          '</div>' +
+          '<button onclick="loadFarmIntoCurrent(' + idx + ')">Show</button>' +
+          '<button onclick="deleteFarm(' + idx + ')">Delete</button>' +
+        '</div>';
+      });
+      farmListEl.innerHTML = html;
+    }
+
+    // ===================================================
+    //  SAVE CURRENT FARM to the list
+    // ===================================================
+    function saveCurrentAsFarm() {
+      if (currentWalk.points.length < 3) {
+        alert("Walk around your farm first — you need at least 3 points to make a shape.");
+        return;
+      }
+      const name = farmNameInput.value.trim();
+      if (!name) {
+        alert("Please type a name for this farm first.");
+        return;
+      }
+      const areaM2 = computeAreaInSquareMeters(currentWalk.points);
+      savedFarms.push({
+        id: "farm_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8),
+        name: name,
+        points: currentWalk.points.slice(),
+        totalDistance: currentWalk.totalDistance,
+        areaM2: areaM2,
+        createdAt: new Date().toISOString()
+      });
+      saveFarmsList();
+      renderFarmList();
+
+      // start fresh for the next farm
+      currentWalk = { points: [], totalDistance: 0 };
+      saveCurrentWalk();
+      refreshDisplay();
+      farmNameInput.value = "";
+      statusEl.textContent = "Saved '" + name + "'. Ready for the next farm.";
+    }
+
+    // ===================================================
+    //  LOAD a saved farm back into view
+    // ===================================================
+    function loadFarmIntoCurrent(idx) {
+      const farm = savedFarms[idx];
+      if (!farm) return;
+      if (currentWalk.points.length > 0) {
+        if (!confirm("This will replace your current walk (" +
+            currentWalk.points.length + " points not saved). Continue?")) return;
+      }
+      currentWalk = {
+        points: farm.points.slice(),
+        totalDistance: farm.totalDistance || 0
+      };
+      saveCurrentWalk();
+      refreshDisplay();
+      statusEl.textContent = "Showing farm: " + farm.name +
+        " (press Clear This Walk to start a new farm)";
+    }
+
+    // ===================================================
+    //  DELETE a saved farm
+    // ===================================================
+    function deleteFarm(idx) {
+      const farm = savedFarms[idx];
+      if (!farm) return;
+      if (!confirm("Delete '" + farm.name + "'? This cannot be undone.")) return;
+      savedFarms.splice(idx, 1);
+      saveFarmsList();
+      renderFarmList();
+      statusEl.textContent = "Deleted '" + farm.name + "'.";
+    }
+
+    // ===================================================
+    //  START walking
+    // ===================================================
     document.getElementById("startBtn").onclick = function () {
       if (watching) return;
       watching = true;
@@ -243,23 +402,21 @@
             acc: position.coords.accuracy,
             time: Date.now()
           };
-
-          // always update the live numbers
           latEl.textContent = newPoint.lat.toFixed(6);
           lonEl.textContent = newPoint.lon.toFixed(6);
           accEl.textContent = newPoint.acc.toFixed(1);
 
-          // but only KEEP the point if it passes the filter
           if (shouldKeepPoint(newPoint)) {
-            if (points.length > 0) {
-              const last = points[points.length - 1];
-              totalDistance += distanceInMeters(
+            const pts = currentWalk.points;
+            if (pts.length > 0) {
+              const last = pts[pts.length - 1];
+              currentWalk.totalDistance += distanceInMeters(
                 last.lat, last.lon, newPoint.lat, newPoint.lon
               );
             }
-            points.push(newPoint);
+            pts.push(newPoint);
             refreshDisplay();
-            save();
+            saveCurrentWalk();
           }
         },
         function (error) {
@@ -269,40 +426,54 @@
       );
     };
 
-    // ---------- STOP ----------
+    // ===================================================
+    //  STOP walking
+    // ===================================================
     document.getElementById("stopBtn").onclick = function () {
       if (watchId !== null) {
         navigator.geolocation.clearWatch(watchId);
         watchId = null;
       }
       watching = false;
-      const areaHa = computeAreaInSquareMeters(points) / 10000;
+      const areaHa = computeAreaInSquareMeters(currentWalk.points) / 10000;
       statusEl.textContent =
-        "Stopped. " + points.length + " points, " +
-        totalDistance.toFixed(1) + " m walked, " +
+        "Stopped. " + currentWalk.points.length + " points, " +
+        currentWalk.totalDistance.toFixed(1) + " m walked, " +
         areaHa.toFixed(4) + " hectares.";
     };
 
-    // ---------- RESET ----------
+    // ===================================================
+    //  CLEAR the current walk
+    // ===================================================
     document.getElementById("resetBtn").onclick = function () {
+      if (currentWalk.points.length > 0) {
+        if (!confirm("Clear the current walk? Saved farms in your list are NOT affected.")) return;
+      }
       if (watchId !== null) {
         navigator.geolocation.clearWatch(watchId);
         watchId = null;
       }
       watching = false;
-      points = [];
-      totalDistance = 0;
+      currentWalk = { points: [], totalDistance: 0 };
       latEl.textContent = "—";
       lonEl.textContent = "—";
       accEl.textContent = "—";
       savedEl.textContent = "";
-      localStorage.removeItem(STORAGE_KEY);
+      localStorage.removeItem(CURRENT_KEY);
       refreshDisplay();
-      statusEl.textContent = "Reset. Press 'Start Walking' to begin.";
+      statusEl.textContent = "Cleared. Press 'Start Walking' to begin.";
     };
 
-    // ---------- when the page opens ----------
-    load();
+    // ===================================================
+    //  SAVE button
+    // ===================================================
+    document.getElementById("saveFarmBtn").onclick = saveCurrentAsFarm;
+
+    // ===================================================
+    //  STARTUP
+    // ===================================================
+    loadCurrentWalk();
+    loadFarmsList();
   </script>
 </body>
 </html>
